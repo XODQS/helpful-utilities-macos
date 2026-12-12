@@ -6,6 +6,7 @@ import ServiceManagement
 
 private let appName = "الخدمات المساعدة"
 
+@MainActor
 final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     private enum Preference {
         static let recording = "ClipboardRecording"
@@ -36,7 +37,11 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
     private var shortcutRequest = UUID()
     private var refreshWork: DispatchWorkItem?
     private var holdRequest = UUID()
-    private var holdBusy = false
+    private var pageRead: BlockOperation?
+    private var overlayRead: BlockOperation?
+    private var cachedMenu: (pid: pid_t, time: TimeInterval, commands: [Shortcut])?
+    private var windowsPane: WindowPane?
+    private let menuSize = NSSize(width: 562, height: 481)
     private var previousApp: NSRunningApplication?
     private var clipboardDestination: NSRunningApplication?
     private let windowCatalog = WindowCatalog()
@@ -98,34 +103,42 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         statusItem = item
         popover.behavior = .transient
+        popover.animates = false
         popover.delegate = self
 
-        history.onChange = { [weak self] in self?.refreshClipboard() }
+        history.onChange = { [weak self] in
+            guard let self, self.section == .clipboard, self.popover.isShown || self.testMode else { return }
+            self.refreshClipboard()
+        }
         history.setRecording(benchmarkMode || preferences.bool(forKey: Preference.recording))
         previousApp = NSWorkspace.shared.frontmostApplication
         appChanges = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
-            guard let self,
-                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.processIdentifier != getpid() else { return }
-            guard app.activationPolicy == .regular else { return }
-            self.previousApp = app
-            self.requestedFront = nil
-            self.recentApps.removeAll { $0 == app.processIdentifier }
-            self.recentApps.insert(app.processIdentifier, at: 0)
-            if self.recentApps.count > 40 { self.recentApps.removeLast() }
+            MainActor.assumeIsolated {
+                guard let self,
+                      let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.processIdentifier != getpid() else { return }
+                guard app.activationPolicy == .regular else { return }
+                self.previousApp = app
+                self.requestedFront = nil
+                self.recentApps.removeAll { $0 == app.processIdentifier }
+                self.recentApps.insert(app.processIdentifier, at: 0)
+                if self.recentApps.count > 40 { self.recentApps.removeLast() }
+            }
         }
         activeChanges = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.installKeys() }
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.installKeys() } }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.keys.stop()
-            self?.keysInstalled = false
-            self?.switcher?.cancel()
-            self?.installKeys()
+            MainActor.assumeIsolated {
+                self?.keys.stop()
+                self?.keysInstalled = false
+                self?.switcher?.cancel()
+                self?.installKeys()
+            }
         }
         keys.onExpand = { [weak self] in self?.switcher?.expand() }
         keys.onCollapse = { [weak self] in self?.switcher?.collapse() }
@@ -147,6 +160,9 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
             }
         }
 
+        if !testMode && !benchmarkMode {
+            DispatchQueue.main.async { [weak self] in self?.prepareMenu() }
+        }
         if testMode {
             let model = NoteStore(store: store)
             try? model.save("أفكار للمشروع\n\nراجع **التصميم** يوم الأحد.\nابدأ بالملاحظات السريعة.", at: 0)
@@ -165,6 +181,7 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
     func applicationWillTerminate(_ notification: Notification) {
         keys.stop()
         history.setRecording(false)
+        history.flushWrites()
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         if let appChanges { NSWorkspace.shared.notificationCenter.removeObserver(appChanges) }
         if let activeChanges { NotificationCenter.default.removeObserver(activeChanges) }
@@ -217,8 +234,10 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
         let tabs = NSSegmentedControl(labels: ["الحافظة", "الملاحظات", "الاختصارات", "النوافذ"],
                                       trackingMode: .selectOne, target: self, action: #selector(selectTab(_:)))
         tabs.segmentStyle = .rounded
-        tabs.controlSize = .regular
+        tabs.controlSize = .large
+        tabs.heightAnchor.constraint(greaterThanOrEqualToConstant: 30).isActive = true
         for (i, image) in ["clipboard", "note.text", "keyboard", "rectangle.on.rectangle"].enumerated() {
+            tabs.setWidth(114, forSegment: i)
             tabs.setImage(symbol(image, size: 12), forSegment: i)
             tabs.setImageScaling(.scaleProportionallyDown, forSegment: i)
             tabs.setToolTip(tabs.label(forSegment: i), forSegment: i)
@@ -228,6 +247,7 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
         gear.widthAnchor.constraint(equalToConstant: 26).isActive = true
         let top = row([tabs, NSView(), gear])
         top.alignment = .centerY
+        top.heightAnchor.constraint(equalToConstant: 51).isActive = true
         top.edgeInsets = .init(top: 12, left: 13, bottom: 7, right: 13)
         let body = NSView()
         let shell = column([top, NSBox.separator(), body], insets: 0)
@@ -238,70 +258,102 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
         return shell
     }
 
+    private func prepareMenu() {
+        guard popover.contentViewController == nil else { return }
+        let controller = NSViewController()
+        let root = createShell()
+        root.frame = NSRect(origin: .zero, size: menuSize)
+        controller.view = root
+        popover.contentViewController = controller
+        popover.contentSize = menuSize
+        let view = clipboardPane()
+        if let body { fill(view, in: body) }
+        refreshClipboard()
+        root.layoutSubtreeIfNeeded()
+    }
+
+    private func clipboardPane() -> ClipPane {
+        if let clipboard { return clipboard }
+        let view = ClipPane()
+        view.choose = { [weak self] clip in
+            guard let self else { return }
+            self.history.copy(clip)
+            self.popover.performClose(nil)
+            if !self.testMode { self.clipboardDestination?.activate() }
+        }
+        view.remove = { [weak self] clip in self?.history.remove(clip) }
+        view.startRecording = { [weak self] in self?.toggleRecording() }
+        view.dismiss = { [weak self] in self?.popover.performClose(nil) }
+        clipboard = view
+        return view
+    }
+
     @objc private func selectTab(_ sender: NSSegmentedControl) {
-        guard let selection = Section(rawValue: sender.selectedSegment) else { return }
-        if selection == .windows {
-            guard notes?.flush() != false else { sender.selectedSegment = section.rawValue; return }
-            sender.selectedSegment = section.rawValue
-            popover.performClose(nil)
-            showWindows(step: nil)
-        } else {
-            openSection(selection)
+        guard let selection = Section(rawValue: sender.selectedSegment), selection != section else { return }
+        openSection(selection)
+    }
+
+    private func endSection() {
+        switch section {
+        case .windows:
+            windowsPane?.stop()
+            refreshWork?.cancel()
+            windowCatalog.stop()
+        case .shortcuts:
+            shortcutRequest = UUID()
+            pageRead?.cancel()
+            pageRead = nil
+        default: break
         }
     }
 
+    func popoverDidClose(_ notification: Notification) { endSection() }
+
     private func openSection(_ selection: Section) {
         guard notes?.flush() != false else { tabBar?.selectedSegment = section.rawValue; return }
-        let target = frontmost().map(AppTarget.init)
+        if !testMode { prepareMenu() }
         let shell = createShell()
         guard let body else { return }
+        endSection()
+        section = selection
+        tabBar?.selectedSegment = selection.rawValue
         let content: NSView
-        let size: NSSize
         switch selection {
         case .clipboard:
             clipboardDestination = frontmost()
-            if clipboard == nil {
-                let view = ClipPane()
-                view.choose = { [weak self] clip in
-                    guard let self else { return }
-                    self.history.copy(clip)
-                    self.popover.performClose(nil)
-                    if !self.testMode { self.clipboardDestination?.activate() }
-                }
-                view.remove = { [weak self] clip in self?.history.remove(clip) }
-                view.startRecording = { [weak self] in self?.toggleRecording() }
-                view.dismiss = { [weak self] in self?.popover.performClose(nil) }
-                clipboard = view
-            }
-            guard let clipboard else { return }
-            if preferences.bool(forKey: Preference.recording) { history.poll() }
+            content = clipboardPane()
             refreshClipboard()
-            content = clipboard
-            size = .init(width: 460, height: 405)
         case .notes:
             if notes == nil { notes = NotesPane(model: NoteStore(store: store)) }
             guard let notes else { return }
             content = notes
-            size = .init(width: 460, height: 420)
         case .shortcuts:
             if shortcuts == nil { shortcuts = makeShortcutBoard(transient: false) }
             guard let shortcuts else { return }
             shortcuts.search.stringValue = ""
-            loadShortcutPage(target: target, view: shortcuts)
             content = shortcuts
-            size = .init(width: 562, height: 481)
+            loadShortcutPage(target: frontmost().map(AppTarget.init), view: shortcuts)
         case .windows:
-            return
+            if windowsPane == nil {
+                let pane = WindowPane()
+                pane.onChoose = { [weak self] window in
+                    guard let self, !self.testMode else { return }
+                    self.popover.performClose(nil)
+                    self.windowSwitcher().activate(window)
+                }
+                pane.onDismiss = { [weak self] in self?.popover.performClose(nil) }
+                pane.onEnable = { [weak self] in self?.enablePreviews() }
+                windowsPane = pane
+            }
+            guard let windowsPane else { return }
+            content = windowsPane
+            showWindowGrid()
         }
-        section = selection
-        tabBar?.selectedSegment = selection.rawValue
-        if content.superview !== body {
-            body.subviews.forEach { $0.removeFromSuperview() }
-            fill(content, in: body)
-        }
+        if content.superview !== body { fill(content, in: body) }
+        for child in body.subviews { child.isHidden = child !== content }
         if testMode {
             if demoWindow == nil {
-                let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                let window = NSWindow(contentRect: NSRect(origin: .zero, size: menuSize),
                                       styleMask: [.titled, .closable], backing: .buffered, defer: true)
                 window.title = appName
                 window.isReleasedWhenClosed = false
@@ -310,23 +362,43 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
                 window.center()
                 demoWindow = window
             }
-            demoWindow?.setContentSize(size)
-            NSApp.activate(ignoringOtherApps: true)
             demoWindow?.makeKeyAndOrderFront(nil)
-        } else if let anchor = statusItem?.button {
-            if popover.contentViewController == nil {
-                let controller = NSViewController()
-                controller.view = shell
-                popover.contentViewController = controller
-            }
-            popover.contentSize = size
-            if !popover.isShown { popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY) }
+        } else if !popover.isShown, let anchor = statusItem?.button {
+            popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
             shell.window?.makeKey()
         }
-        if selection == .clipboard { clipboard?.prepare() }
-        if selection == .notes { notes?.focus() }
-        if selection == .shortcuts { shortcuts?.window?.makeFirstResponder(shortcuts?.search) }
+        switch selection {
+        case .clipboard:
+            clipboard?.prepare()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.popover.isShown, self.section == .clipboard,
+                      self.preferences.bool(forKey: Preference.recording) else { return }
+                self.history.poll()
+            }
+        case .notes: notes?.focus()
+        case .shortcuts: shell.window?.makeFirstResponder(shortcuts?.search)
+        case .windows: shell.window?.makeFirstResponder(windowsPane?.search)
+        }
+    }
+
+    private func showWindowGrid() {
+        if testMode {
+            let names = ["Finder", "Safari", "Mail", "Notes", "Calendar", "Maps", "Music"]
+            windowsPane?.start(names.enumerated().map {
+                .application(AppTarget(pid: pid_t(100000 + $0.offset), name: $0.element))
+            }, previews: false, offerEnable: false)
+            return
+        }
+        let targets = orderedTargets(front: frontmost()?.processIdentifier)
+        var previews = false
+        var offerEnable = false
+        if #available(macOS 14, *) {
+            previews = preferences.bool(forKey: Preference.previews) && CGPreflightScreenCaptureAccess()
+            offerEnable = !previews
+        }
+        windowsPane?.start(windowCatalog.snapshot(targets), previews: previews, offerEnable: offerEnable)
+        if DesktopAccess.allowed { refreshWindows(targets) }
     }
 
     private func refreshClipboard() {
@@ -452,8 +524,17 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
     @objc private func togglePreviews() {
         let enabled = !preferences.bool(forKey: Preference.previews)
         preferences.set(enabled, forKey: Preference.previews)
-        if enabled, !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
-        switcher?.previewsEnabled = enabled
+        if enabled { enablePreviews() }
+        else if popover.isShown, section == .windows { showWindowGrid() }
+    }
+
+    private func enablePreviews() {
+        guard !testMode else { return }
+        preferences.set(true, forKey: Preference.previews)
+        if !CGPreflightScreenCaptureAccess(), !CGRequestScreenCaptureAccess() {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+        }
+        if popover.isShown, section == .windows { showWindowGrid() }
     }
 
     @available(macOS 13, *)
@@ -477,13 +558,13 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
         keys.commandHoldDelay = commandHoldDelay
         let config = (preferences.bool(forKey: Preference.commandTab), preferences.bool(forKey: Preference.commandHold),
                       preferences.bool(forKey: Preference.clipboardKey))
+        if keysInstalled, let currentKeyConfig, currentKeyConfig == config, keys.isHealthy { return }
         if !DesktopAccess.allowed, config.0 || config.1 || config.2 {
             if keysInstalled { keys.stop() }
             keysInstalled = false
             currentKeyConfig = nil
             return
         }
-        if keysInstalled, let currentKeyConfig, currentKeyConfig == config, keys.isHealthy { return }
         currentKeyConfig = config
         keysInstalled = keys.configure(windows: config.0, shortcuts: config.1, clipboard: config.2)
     }
@@ -564,7 +645,7 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
             return
         }
         view.update(app: target.name, shortcuts: [], caption: "جارٍ قراءة قوائم التطبيق…")
-        loadShortcuts(target: target) { [weak self, weak view] commands in
+        pageRead = loadShortcuts(target: target) { [weak self, weak view] commands in
             guard let self, self.shortcutRequest == request else { return }
             view?.onChoose = { [weak self] shortcut in self?.performShortcut(shortcut, target: target) }
             let caption = commands.allSatisfy { $0.screenshot != nil }
@@ -574,21 +655,37 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
         }
     }
 
-    private func loadShortcuts(target: AppTarget, completion: @escaping ([Shortcut]) -> Void) {
-        shortcutQueue.async {
-            let shortcuts = DesktopAccess.shortcuts(for: target) + ScreenshotShortcut.entries()
-            DispatchQueue.main.async { completion(shortcuts) }
+    private func loadShortcuts(target: AppTarget, completion: @escaping ([Shortcut]) -> Void) -> BlockOperation? {
+        if let cachedMenu, cachedMenu.pid == target.pid,
+           ProcessInfo.processInfo.systemUptime - cachedMenu.time < 3 {
+            completion(cachedMenu.commands)
+            return nil
         }
+        let task = BlockOperation()
+        task.addExecutionBlock { [weak self, weak task] in
+            guard let task, !task.isCancelled else { return }
+            let commands = DesktopAccess.shortcuts(for: target, cancelled: { task.isCancelled })
+            guard !task.isCancelled else { return }
+            let result = commands + ScreenshotShortcut.entries()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !task.isCancelled else { return }
+                if !commands.isEmpty {
+                    self.cachedMenu = (target.pid, ProcessInfo.processInfo.systemUptime, result)
+                }
+                completion(result)
+            }
+        }
+        shortcutQueue.async { task.start() }
+        return task
     }
 
     private func showShortcutOverlay() {
-        guard !holdBusy, let target = frontmost().map(AppTarget.init) else { return }
+        guard let target = frontmost().map(AppTarget.init) else { return }
+        hideShortcutOverlay()
         let request = UUID()
         holdRequest = request
-        holdBusy = true
-        loadShortcuts(target: target) { [weak self] commands in
+        overlayRead = loadShortcuts(target: target) { [weak self] commands in
             guard let self else { return }
-            self.holdBusy = false
             guard self.holdRequest == request else { return }
             let panel = SwitcherPanel(contentRect: NSRect(x: 0, y: 0, width: 720, height: 465),
                                       styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: true)
@@ -608,21 +705,15 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
 
     private func hideShortcutOverlay() {
         holdRequest = UUID()
+        overlayRead?.cancel()
+        overlayRead = nil
         shortcutOverlay?.orderOut(nil)
         shortcutOverlay = nil
     }
 
-    private func showWindows(step: Int?) {
-        if testMode {
-            let targets = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.prefix(3)
-            let titles = ["ملاحظات المشروع", "ملفات العمل", "نافذة الإعدادات"]
-            windowSwitcher().displaySample(zip(targets, titles).map {
-                SwitchWindow(target: AppTarget($0.0), element: nil, title: $0.1, minimized: false)
-            })
-            return
-        }
+    private func showWindows(step: Int) {
         let switcher = windowSwitcher()
-        if let step, switcher.isKeyboardSession { switcher.move(step); return }
+        if switcher.active { switcher.move(step); return }
         let actual = frontmost()?.processIdentifier
         var front = actual
         if let pending = requestedFront, pending.origin == actual,
@@ -631,24 +722,22 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
         }
         let targets = orderedTargets(front: front)
         if popover.isShown { popover.performClose(nil) }
-        if step != nil { hideShortcutOverlay() }
+        hideShortcutOverlay()
         switcher.previewsEnabled = preferences.bool(forKey: Preference.previews)
-        if let step {
-            switcher.showApps(targets, step: step, front: front)
-        } else {
-            guard DesktopAccess.allowed else { requestPermissions(); return }
-            switcher.showWindows(windowCatalog.snapshot(targets))
-            refreshWindows(targets)
-        }
+        switcher.showApps(targets, step: step, front: front)
     }
 
     private func refreshWindows(_ targets: [AppTarget]) {
         windowCatalog.onRefresh = { [weak self] in
-            guard let self, let switcher = self.switcher, switcher.active else { return }
+            guard let self else { return }
             self.refreshWork?.cancel()
-            let work = DispatchWorkItem { [weak self, weak switcher] in
-                guard let self, let switcher, switcher.active else { return }
-                switcher.update(self.windowCatalog.snapshot(targets))
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                if self.switcher?.active == true {
+                    self.switcher?.update(self.windowCatalog.snapshot(targets))
+                } else if self.popover.isShown, self.section == .windows {
+                    self.windowsPane?.update(self.windowCatalog.snapshot(targets))
+                }
             }
             self.refreshWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.025, execute: work)
@@ -681,6 +770,10 @@ final class UtilitiesApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, NS
                 self.recentApps.removeAll { $0 == origin }
                 self.recentApps.insert(origin, at: 0)
             }
+        }
+        view.onEndExpansion = { [weak self] in
+            self?.refreshWork?.cancel()
+            self?.windowCatalog.stop()
         }
         view.onExpand = { [weak self, weak view] target in
             guard let self else { return }

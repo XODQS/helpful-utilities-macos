@@ -3,13 +3,15 @@
 
 import AppKit
 
-if CommandLine.arguments.contains("--self-test") {
-    runSelfTests()
-} else {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-    let delegate = UtilitiesApp(testMode: CommandLine.arguments.contains("--ui-test"),
-                                benchmarkMode: CommandLine.arguments.contains("--benchmark"))
-    app.delegate = delegate
-    withExtendedLifetime(delegate) { app.run() }
+MainActor.assumeIsolated {
+    if CommandLine.arguments.contains("--self-test") {
+        runSelfTests()
+    } else {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = UtilitiesApp(testMode: CommandLine.arguments.contains("--ui-test"),
+                                    benchmarkMode: CommandLine.arguments.contains("--benchmark"))
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
 }

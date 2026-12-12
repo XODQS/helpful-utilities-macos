@@ -60,6 +60,7 @@ final class NotesPane: NSView, NSTextViewDelegate {
     private let status = hint("")
     private var selected = 0
     private var pending: Timer?
+    private var countID = UUID()
     private var dirty = false
     private var preview = false
 
@@ -134,6 +135,7 @@ final class NotesPane: NSView, NSTextViewDelegate {
     }
 
     func textDidChange(_ notification: Notification) {
+        countID = UUID()
         dirty = true
         pending?.invalidate()
         pending = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
@@ -195,12 +197,24 @@ final class NotesPane: NSView, NSTextViewDelegate {
 
     private func showCount() {
         let text = preview ? model.notes[selected] : editor.string
-        let words = text.reduce(into: (count: 0, inWord: false)) { state, character in
-            if !character.isWhitespace && !state.inWord { state.count += 1 }
-            state.inWord = !character.isWhitespace
-        }.count
-        let saving = dirty ? "  ·  جارٍ الحفظ" : ""
-        status.stringValue = "\(words) كلمة  ·  \(text.count) حرف  ·  محفوظ محليًا\(saving)"
+        let request = UUID()
+        countID = request
+        status.stringValue = "محفوظ محليًا"
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var words = 0
+            var characters = 0
+            var inWord = false
+            for character in text {
+                characters += 1
+                if !character.isWhitespace && !inWord { words += 1 }
+                inWord = !character.isWhitespace
+            }
+            let message = "\(words) كلمة  ·  \(characters) حرف  ·  محفوظ محليًا"
+            DispatchQueue.main.async {
+                guard let self, self.countID == request, !self.dirty else { return }
+                self.status.stringValue = message
+            }
+        }
     }
 
     @objc private func importNote() {

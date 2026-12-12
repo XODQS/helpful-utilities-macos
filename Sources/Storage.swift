@@ -27,7 +27,7 @@ struct LocalStore {
     }
 }
 
-struct Clip: Codable {
+struct Clip: Codable, Equatable {
     let text: String
     let date: Date
 
@@ -52,6 +52,8 @@ final class ClipboardHistory {
 
     private let board: NSPasteboard
     private let store: LocalStore
+    private let writer = DispatchQueue(label: "helpful.history-writes", qos: .utility)
+    private var revision: UInt64 = 0
     private var lastCount: Int
     private var timer: Timer?
     private(set) var clips: [Clip]
@@ -116,13 +118,25 @@ final class ClipboardHistory {
         save()
     }
 
+    /// Serialize atomic writes so an older snapshot cannot overwrite a subsequent clear.
     private func save() {
-        do {
-            try store.write(clips, to: Self.file)
-            saveFailed = false
-        } catch { saveFailed = true }
+        revision &+= 1
+        writer.async { [weak self, clips, store, revision] in
+            let failed: Bool
+            do {
+                try store.write(clips, to: Self.file)
+                failed = false
+            } catch { failed = true }
+            DispatchQueue.main.async {
+                guard let self, self.revision == revision, self.saveFailed != failed else { return }
+                self.saveFailed = failed
+                self.onChange?()
+            }
+        }
         onChange?()
     }
+
+    func flushWrites() { writer.sync {} }
 }
 
 final class NoteStore {

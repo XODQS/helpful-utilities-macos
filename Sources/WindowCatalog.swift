@@ -18,7 +18,7 @@ final class WindowCatalog {
         return queue
     }()
     private var entries: [pid_t: Entry] = [:]
-    private var pending = Set<pid_t>()
+    private var pending: [pid_t: BlockOperation] = [:]
     private var requested = Set<pid_t>()
 
     private let readWindows: (AppTarget) -> [SwitchWindow]?
@@ -28,24 +28,39 @@ final class WindowCatalog {
         self.readWindows = readWindows
     }
 
+    func stop() {
+        for operation in pending.values { operation.cancel() }
+        pending.removeAll()
+        requested.removeAll()
+        onRefresh = nil
+    }
+
     func refresh(_ targets: [AppTarget]) {
         requested = Set(targets.map(\.pid))
+        for (pid, operation) in pending where !requested.contains(pid) {
+            operation.cancel()
+            pending[pid] = nil
+        }
         let now = ProcessInfo.processInfo.systemUptime
         entries = entries.filter { now - $0.value.updated < 120 }
         for target in targets {
             if let entry = entries[target.pid], now - entry.updated < 1 { continue }
-            guard pending.insert(target.pid).inserted else { continue }
-            workers.addOperation { [weak self, readWindows] in
+            guard pending[target.pid] == nil else { continue }
+            let operation = BlockOperation()
+            pending[target.pid] = operation
+            operation.addExecutionBlock { [weak self, weak operation, readWindows] in
+                guard let operation, !operation.isCancelled else { return }
                 let windows = readWindows(target)
                 DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.pending.remove(target.pid)
+                    guard let self, !operation.isCancelled, self.pending[target.pid] === operation else { return }
+                    self.pending[target.pid] = nil
                     if let windows {
                         self.entries[target.pid] = Entry(windows: windows, updated: ProcessInfo.processInfo.systemUptime)
                     }
                     if self.requested.contains(target.pid) { self.onRefresh?() }
                 }
             }
+            workers.addOperation(operation)
         }
     }
 
@@ -54,11 +69,11 @@ final class WindowCatalog {
         var others: [SwitchWindow] = []
         let now = ProcessInfo.processInfo.systemUptime
         for target in targets {
-            if let entry = entries[target.pid], now - entry.updated < 120, let window = entry.windows.first {
+            if let entry = entries[target.pid], now - entry.updated < 8, let window = entry.windows.first {
                 first.append(window)
                 others.append(contentsOf: entry.windows.dropFirst())
             } else {
-                first.append(SwitchWindow(target: target, element: nil, title: target.name, minimized: false))
+                first.append(.application(target))
             }
         }
         return first + others

@@ -4,6 +4,7 @@
 import AppKit
 import Carbon
 
+@MainActor
 func runSelfTests() {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("HelpfulUtilitiesTest-\(UUID())")
     let store = LocalStore(directory: root)
@@ -48,6 +49,7 @@ func runSelfTests() {
             history.poll()
         }
         check(history.clips.count == 80 && history.clips.first?.text == "item 85", "history bound")
+        history.flushWrites()
         let reopened = ClipboardHistory(board: board, store: store)
         check(reopened.clips.count == 80, "history persists")
         reopened.copy(reopened.clips[3])
@@ -55,6 +57,7 @@ func runSelfTests() {
         check(board.string(forType: .string) == "item 82" && reopened.clips.first?.text == "item 85",
               "restore clipboard without re-recording")
         reopened.clear()
+        reopened.flushWrites()
         check(ClipboardHistory(board: board, store: store).clips.isEmpty, "clear persists")
     } else {
         print("SKIP: Clipboard polling tests because Secure Input is active")
@@ -79,6 +82,27 @@ func runSelfTests() {
     let previous = AppTarget(pid: 12, name: "B")
     let last = AppTarget(pid: 13, name: "C")
     let targets = [current, previous, last]
+    let frame = CGRect(x: 10, y: 20, width: 900, height: 600)
+    let back = CGRect(x: 70, y: 30, width: 700, height: 400)
+    let candidates = [
+        PreviewCandidate(id: 1, pid: previous.pid, title: "Same", bounds: back, onScreen: true),
+        PreviewCandidate(id: 2, pid: current.pid, title: "Hidden", bounds: .zero, onScreen: false),
+        PreviewCandidate(id: 3, pid: current.pid, title: "Same", bounds: frame, onScreen: true),
+        PreviewCandidate(id: 4, pid: current.pid, title: "Same", bounds: back, onScreen: true)
+    ]
+    func previewID(_ title: String, _ bounds: CGRect?, minimized: Bool = false) -> CGWindowID? {
+        let window = SwitchWindow(target: current, element: AXUIElementCreateApplication(current.pid),
+                                  title: title, minimized: minimized, bounds: bounds)
+        return PreviewCandidate.match(window, in: candidates)
+    }
+    check(PreviewCandidate.match(.application(current), in: candidates) == 3,
+          "app strip picks the front on-screen window for the correct process")
+    check(PreviewCandidate.match(.application(last), in: candidates) == nil,
+          "windowless app never borrows a different app's thumbnail")
+    check(previewID("Same", back) == 4, "size and position disambiguate duplicate titles")
+    check(previewID("Edited", frame.offsetBy(dx: 1, dy: 1)) == 3, "title changes and pixel rounding")
+    check(previewID("Same", nil) == nil, "ambiguous window does not show another preview")
+    check(previewID("Same", frame, minimized: true) == nil, "minimized windows use a fallback")
     let gate = DispatchSemaphore(value: 0)
     let catalog = WindowCatalog { app in
         guard app.pid == current.pid else { return app.pid == previous.pid ? nil : [] }
@@ -130,6 +154,43 @@ func runSelfTests() {
     check(switcher.selectedWindow?.target.pid == last.pid, "reverse cycle wraps to last app")
     switcher.cancel()
     check(!switcher.active && switcher.selectedWindow == nil, "cancel clears selection")
+    let pane = WindowPane()
+    let pages = (0..<9).map { SwitchWindow.application(AppTarget(pid: pid_t(99000 + $0), name: "Test \($0)")) }
+    var chosen = ""
+    pane.onChoose = { chosen = $0.title }
+    pane.start(pages, previews: false, offerEnable: false)
+    let editor = NSTextView()
+    func press(_ key: Selector) { _ = pane.control(pane.search, textView: editor, doCommandBy: key) }
+    press(#selector(NSResponder.moveDown(_:)))
+    press(#selector(NSResponder.moveDown(_:)))
+    press(#selector(NSResponder.insertNewline(_:)))
+    check(chosen == "Test 6", "grid navigation reaches the next page")
+    pane.search.stringValue = "Test 8"
+    pane.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+    press(#selector(NSResponder.insertNewline(_:)))
+    check(chosen == "Test 8", "window search opens the filtered item")
+    pane.stop()
+    let boardView = ShortcutBoard(transient: false)
+    boardView.onChoose = { chosen = $0.title }
+    boardView.update(app: "Test", shortcuts: [
+        Shortcut(title: "Disabled", group: "File", keys: "⌘A", enabled: false),
+        Shortcut(title: "First", group: "File", keys: "⌘B"),
+        Shortcut(title: "Second", group: "Edit", keys: "⌘C")
+    ], caption: "")
+    func accept() {
+        _ = boardView.control(boardView.search, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+    }
+    accept()
+    check(chosen == "First", "shortcut navigation skips unavailable commands")
+    boardView.search.stringValue = "⌘C"
+    boardView.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+    accept()
+    check(chosen == "Second", "keyboard selection matches shortcut search")
+    boardView.search.stringValue = "Missing"
+    boardView.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+    chosen = ""
+    accept()
+    check(chosen.isEmpty, "empty results never execute a stale shortcut")
     var gesture = CommandGesture()
     check(!gesture.update(down: true, time: 1), "first Command press does not trigger")
     check(!gesture.update(down: false, time: 1.05), "Command release does not trigger")

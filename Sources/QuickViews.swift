@@ -46,8 +46,6 @@ final class ClipPane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSear
         search.setAccessibilityLabel("بحث في الحافظة")
         search.sendsSearchStringImmediately = true
         search.delegate = self
-        search.target = self
-        search.action = #selector(filter)
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
@@ -94,12 +92,16 @@ final class ClipPane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSear
     required init?(coder: NSCoder) { nil }
 
     func prepare() {
-        search.stringValue = ""
-        filter()
+        if !search.stringValue.isEmpty {
+            search.stringValue = ""
+            filter()
+        } else { select(0) }
         window?.makeFirstResponder(search)
     }
 
     func update(_ clips: [Clip], recording: Bool, storageIssue: Bool, shortcutEnabled: Bool) {
+        guard self.clips != clips || self.recording != recording || self.storageIssue != storageIssue ||
+              self.shortcutEnabled != shortcutEnabled else { return }
         let selection = matches.indices.contains(table.selectedRow) ? self.clips[matches[table.selectedRow]].text : nil
         self.clips = clips
         self.recording = recording
@@ -127,24 +129,11 @@ final class ClipPane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSear
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row index: Int) -> NSView? {
         let clip = clips[matches[index]]
-        let label = NSTextField(labelWithString: clip.label)
-        label.font = .systemFont(ofSize: 13, weight: .medium)
-        label.maximumNumberOfLines = 1
-        label.lineBreakMode = .byTruncatingTail
+        let id = NSUserInterfaceItemIdentifier("clipboardRow")
+        let cell = tableView.makeView(withIdentifier: id, owner: self) as? ListCell ?? ListCell(id: id)
         let today = Calendar.current.isDateInToday(clip.date)
-        let time = hint(clip.date.formatted(date: today ? .omitted : .numeric, time: .shortened))
-        time.alignment = .natural
-        let icon = NSImageView(image: symbol("text.alignleft") ?? NSImage())
-        icon.contentTintColor = .secondaryLabelColor
-        icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
-        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        time.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let stack = row([icon, label, NSView(), time])
-        stack.alignment = .centerY
-        stack.edgeInsets = .init(top: 5, left: 10, bottom: 5, right: 10)
-        let view = NSView()
-        fill(stack, in: view)
-        return view
+        cell.show(clip.label, detail: "", value: clip.date.formatted(date: today ? .omitted : .numeric, time: .shortened))
+        return cell
     }
 
     private func select(_ index: Int) {
@@ -191,10 +180,6 @@ final class ClipPane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSear
     }
 }
 
-private final class FlippedView: NSView {
-    override var isFlipped: Bool { true }
-}
-
 func shortcutGroups(_ commands: [Shortcut]) -> [(title: String, commands: [Shortcut])] {
     var groups: [String] = []
     var byName: [String: [Shortcut]] = [:]
@@ -206,48 +191,65 @@ func shortcutGroups(_ commands: [Shortcut]) -> [(title: String, commands: [Short
     return groups.map { ($0, byName[$0] ?? []) }
 }
 
-private final class ShortcutButton: NSButton {
-    private let activate: () -> Void
+/// A table only asks for cells that will be displayed. Keep the subviews across scrolls.
+private final class ListCell: NSTableCellView {
+    private let name = NSTextField(labelWithString: "")
+    private let group = hint("")
+    private let value = hint("")
+    private var valueWidth: CGFloat = 0
 
-    init(_ shortcut: Shortcut, activate: @escaping () -> Void) {
-        self.activate = activate
+    init(id: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)
-        title = ""
-        isBordered = false
-        isEnabled = shortcut.enabled
-        target = self
-        action = #selector(run)
-        setAccessibilityLabel("\(shortcut.title)، \(shortcut.keys)")
-        toolTip = shortcut.enabled ? "تنفيذ \(shortcut.title)" : "الأمر غير متاح في التطبيق الآن"
-        let name = NSTextField(labelWithString: shortcut.title)
-        name.font = .systemFont(ofSize: 12)
-        name.maximumNumberOfLines = 1
-        name.lineBreakMode = .byTruncatingTail
-        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let keys = NSTextField(labelWithString: shortcut.keys)
-        keys.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
-        keys.textColor = shortcut.enabled ? .controlAccentColor : .tertiaryLabelColor
-        keys.setContentCompressionResistancePriority(.required, for: .horizontal)
-        if !shortcut.enabled { name.textColor = .tertiaryLabelColor }
-        let labels = row([name, NSView(), keys])
-        labels.alignment = .centerY
-        labels.setAccessibilityElement(false)
-        fill(labels, in: self)
-        heightAnchor.constraint(equalToConstant: 21).isActive = true
+        identifier = id
+        name.font = .systemFont(ofSize: 13, weight: .medium)
+        group.font = .systemFont(ofSize: 11)
+        group.alignment = .natural
+        value.alignment = .center
+        value.baseWritingDirection = .leftToRight
+        value.wantsLayer = true
+        value.layer?.cornerRadius = 6
+        for label in [name, group, value] {
+            label.maximumNumberOfLines = 1
+            label.lineBreakMode = .byTruncatingTail
+            addSubview(label)
+        }
+        textField = name
     }
 
     required init?(coder: NSCoder) { nil }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        super.hitTest(point) == nil ? nil : self
+    func show(_ text: String, detail: String, value string: String, enabled: Bool = true) {
+        name.stringValue = text
+        name.textColor = enabled ? .labelColor : .tertiaryLabelColor
+        group.stringValue = detail
+        group.isHidden = detail.isEmpty
+        value.stringValue = string
+        value.font = detail.isEmpty ? .systemFont(ofSize: 11) : .monospacedSystemFont(ofSize: 13, weight: .medium)
+        value.textColor = !enabled ? .tertiaryLabelColor : detail.isEmpty ? .secondaryLabelColor : .labelColor
+        value.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(detail.isEmpty ? 0 : 0.08).cgColor
+        valueWidth = max(52, ceil(value.intrinsicContentSize.width) + 14)
+        setAccessibilityLabel([text, detail, string].filter { !$0.isEmpty }.joined(separator: "، "))
+        toolTip = enabled ? text : "الأمر غير متاح في التطبيق الآن"
+        needsLayout = true
     }
 
-    @objc private func run() { if isEnabled { activate() } }
+    override func layout() {
+        super.layout()
+        let width = min(bounds.width * 0.45, valueWidth)
+        let available = max(0, bounds.width - width - 28)
+        let mid = floor(bounds.midY)
+        value.frame = CGRect(x: bounds.width - width - 8, y: mid - 9, width: width, height: 19)
+        let top = isFlipped ? mid - 17 : mid - 1
+        name.frame = CGRect(x: 10, y: group.isHidden ? mid - 9 : top, width: available, height: 18)
+        group.frame = CGRect(x: 10, y: isFlipped ? mid + 2 : mid - 17, width: available, height: 15)
+    }
 }
 
-final class ShortcutBoard: NSView, NSSearchFieldDelegate {
+private final class CommandTable: NSTableView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+final class ShortcutBoard: NSView, NSSearchFieldDelegate, NSTableViewDelegate, NSTableViewDataSource {
     let search = NSSearchField()
     private let title = heading("اختصارات التطبيق")
     private let caption = hint("")
@@ -255,107 +257,116 @@ final class ShortcutBoard: NSView, NSSearchFieldDelegate {
     var onChoose: ((Shortcut) -> Void)?
     var onPrint: ((String, [Shortcut]) -> Void)?
     var onDismiss: (() -> Void)?
-    private let scroll = NSScrollView()
-    private let host = FlippedView()
-    private var content: NSView?
-    private var matches: [Shortcut] = []
-    private var searchUpdate: DispatchWorkItem?
-    private let columns: Int
+    private let table = CommandTable()
+    private var commands: [Shortcut] = []
+    private var visible: [Shortcut] = []
+    private var status = ""
 
     init(transient: Bool) {
-        columns = transient ? 3 : 2
         super.init(frame: .zero)
-        search.placeholderString = "ابحث عن أمر أو اختصار"
+        search.placeholderString = "ابحث بالأمر أو القائمة أو مفاتيح الاختصار"
         search.delegate = self
         search.sendsSearchStringImmediately = true
+        let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
-        scroll.documentView = host
-        host.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            host.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
-            host.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-            host.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
-        ])
+        scroll.documentView = table
+        table.backgroundColor = .clear
+        table.headerView = nil
+        table.rowHeight = 42
+        table.style = .inset
+        table.intercellSpacing = .init(width: 0, height: 2)
+        table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        table.addTableColumn(NSTableColumn(identifier: .init("command")))
+        table.delegate = self
+        table.dataSource = self
+        table.target = self
+        table.action = #selector(clicked)
         let printButton = iconButton("printer", title: "طباعة الاختصارات أو حفظها PDF", target: self,
                                      action: #selector(printList))
         printButton.widthAnchor.constraint(equalToConstant: 26).isActive = true
         printButton.isEnabled = false
         self.printButton = printButton
+        title.lineBreakMode = .byTruncatingTail
+        title.font = .systemFont(ofSize: 17, weight: .semibold)
         let header = row([printButton, NSView(), title])
         header.alignment = .centerY
-        fill(column(transient ? [header, caption, scroll] : [header, caption, search, scroll], insets: 15), in: self)
+        var parts: [NSView] = [header]
+        if !transient { parts.append(search) }
+        parts += [scroll, NSBox.separator(), caption]
+        fill(column(parts, insets: 14), in: self)
     }
 
     required init?(coder: NSCoder) { nil }
 
     func update(app: String, shortcuts: [Shortcut], caption: String) {
         title.stringValue = app
-        self.caption.stringValue = caption
-        matches = shortcuts
+        status = caption
+        commands = shortcuts
         printButton?.isEnabled = !shortcuts.isEmpty
-        rebuild()
+        filter()
     }
 
     func showStatus(_ value: String) { caption.stringValue = value }
+    func controlTextDidChange(_ notification: Notification) { filter() }
 
-    func controlTextDidChange(_ notification: Notification) {
-        searchUpdate?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.rebuild() }
-        searchUpdate = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: work)
+    private func filter() {
+        let q = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        visible = q.isEmpty ? commands : commands.filter {
+            $0.title.localizedStandardContains(q) || $0.group.localizedStandardContains(q) ||
+            $0.keys.localizedStandardContains(q)
+        }
+        caption.stringValue = q.isEmpty || commands.isEmpty ? status :
+            visible.isEmpty ? "لا توجد اختصارات مطابقة" : "\(visible.count) نتيجة  ·  ↵ لتنفيذ المحدد"
+        table.reloadData()
+        table.deselectAll(nil)
+        if !visible.isEmpty { table.scrollRowToVisible(0) }
+        if let first = visible.firstIndex(where: \.enabled) {
+            table.selectRowIndexes(IndexSet(integer: first), byExtendingSelection: false)
+        }
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { visible.count }
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        visible.indices.contains(row) && visible[row].enabled
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row index: Int) -> NSView? {
+        let shortcut = visible[index]
+        let id = NSUserInterfaceItemIdentifier("commandRow")
+        let cell = tableView.makeView(withIdentifier: id, owner: self) as? ListCell ?? ListCell(id: id)
+        cell.show(shortcut.title, detail: shortcut.group.isEmpty ? "عام" : shortcut.group,
+                  value: shortcut.keys, enabled: shortcut.enabled)
+        return cell
+    }
+
+    private func move(_ step: Int) {
+        var index = table.selectedRow + step
+        while visible.indices.contains(index) {
+            if visible[index].enabled {
+                table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+                table.scrollRowToVisible(index)
+                return
+            }
+            index += step
+        }
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        guard selector == #selector(NSResponder.cancelOperation(_:)), search.stringValue.isEmpty else { return false }
-        onDismiss?()
+        switch selector {
+        case #selector(NSResponder.moveUp(_:)): move(-1)
+        case #selector(NSResponder.moveDown(_:)): move(1)
+        case #selector(NSResponder.insertNewline(_:)): choose(table.selectedRow)
+        case #selector(NSResponder.cancelOperation(_:)) where search.stringValue.isEmpty: onDismiss?()
+        default: return false
+        }
         return true
     }
 
-    @objc private func printList() { if !matches.isEmpty { onPrint?(title.stringValue, matches) } }
-
-    private func rebuild() {
-        searchUpdate?.cancel()
-        searchUpdate = nil
-        content?.removeFromSuperview()
-        let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let visible = matches.filter {
-            query.isEmpty || $0.title.localizedStandardContains(query)
-                          || $0.group.localizedStandardContains(query) || $0.keys.localizedStandardContains(query)
-        }
-        if visible.isEmpty, !query.isEmpty {
-            scroll.contentView.scroll(to: .zero)
-            let empty = hint("لا توجد اختصارات مطابقة. جرّب اسم الأمر أو رمز الاختصار.")
-            content = empty
-            fill(empty, in: host)
-            return
-        }
-        let stacks = (0..<columns).map { _ in column([], insets: 0) }
-        var loads = Array(repeating: 0, count: columns)
-        for (group, values) in shortcutGroups(visible) {
-            guard let index = loads.indices.min(by: { loads[$0] < loads[$1] }) else { continue }
-            let heading = hint(group)
-            heading.font = .systemFont(ofSize: 11, weight: .semibold)
-            heading.maximumNumberOfLines = 1
-            heading.lineBreakMode = .byTruncatingTail
-            let rows = values.map { shortcut in
-                ShortcutButton(shortcut) { [weak self] in self?.onChoose?(shortcut) }
-            }
-            let card = column([heading, NSBox.separator()] + rows, insets: 9)
-            card.spacing = 5
-            card.wantsLayer = true
-            card.layer?.cornerRadius = 9
-            card.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.065).cgColor
-            stacks[index].addArrangedSubview(card)
-            card.widthAnchor.constraint(equalTo: stacks[index].widthAnchor).isActive = true
-            loads[index] += values.count + 2
-        }
-        let grid = row(stacks)
-        grid.alignment = .top
-        grid.distribution = .fillEqually
-        content = grid
-        fill(grid, in: host)
-        scroll.contentView.scroll(to: .zero)
-        scroll.reflectScrolledClipView(scroll.contentView)
+    private func choose(_ index: Int) {
+        if visible.indices.contains(index), visible[index].enabled { onChoose?(visible[index]) }
     }
+
+    @objc private func clicked() { choose(table.clickedRow) }
+    @objc private func printList() { if !commands.isEmpty { onPrint?(title.stringValue, commands) } }
 }

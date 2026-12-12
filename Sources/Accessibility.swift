@@ -3,7 +3,6 @@
 
 import AppKit
 import ApplicationServices
-import ScreenCaptureKit
 
 struct Shortcut {
     let title: String
@@ -17,7 +16,6 @@ struct Shortcut {
 struct AppTarget {
     let pid: pid_t
     let name: String
-
 }
 
 extension AppTarget {
@@ -32,6 +30,17 @@ struct SwitchWindow {
     let element: AXUIElement?
     let title: String
     let minimized: Bool
+    var bounds: CGRect? = nil
+
+    static func application(_ target: AppTarget) -> SwitchWindow {
+        SwitchWindow(target: target, element: nil, title: target.name, minimized: false)
+    }
+
+    func representsSameWindow(as other: SwitchWindow) -> Bool {
+        guard target.pid == other.target.pid else { return false }
+        if let element, let otherElement = other.element { return CFEqual(element, otherElement) }
+        return element == nil && other.element == nil && title == other.title
+    }
 }
 
 enum DesktopAccess {
@@ -61,38 +70,42 @@ enum DesktopAccess {
         return app
     }
 
-    static func shortcuts(for target: AppTarget) -> [Shortcut] {
+    static func shortcuts(for target: AppTarget, cancelled: () -> Bool = { false }) -> [Shortcut] {
         let app = application(target.pid)
         guard let bar: AXUIElement = read(app, kAXMenuBarAttribute) else { return [] }
         let deadline = ProcessInfo.processInfo.systemUptime + 1.4
         var budget = 1100
         var matches: [Shortcut] = []
 
+        let attributes = [kAXRoleAttribute, kAXTitleAttribute, kAXMenuItemCmdCharAttribute,
+                          kAXMenuItemCmdGlyphAttribute, kAXMenuItemCmdModifiersAttribute,
+                          kAXEnabledAttribute, kAXChildrenAttribute] as CFArray
+
         func walk(_ node: AXUIElement, path: [String], depth: Int) {
-            guard depth < 12, budget > 0,
+            guard depth < 12, budget > 0, !cancelled(),
                   ProcessInfo.processInfo.systemUptime < deadline else { return }
             budget -= 1
-            let role: String? = read(node, kAXRoleAttribute)
-            let title: String = read(node, kAXTitleAttribute) ?? ""
-            if role == kAXMenuItemRole, !title.isEmpty {
-                let char: String = read(node, kAXMenuItemCmdCharAttribute) ?? ""
-                let glyph: Int = char.isEmpty ? read(node, kAXMenuItemCmdGlyphAttribute) ?? 0 : 0
-                if let key = shortcutKey(character: char, glyph: glyph) {
-                    let modifiers: Int = read(node, kAXMenuItemCmdModifiersAttribute) ?? 0
-                    let enabled: Bool = read(node, kAXEnabledAttribute) ?? true
-                    matches.append(Shortcut(title: title, group: path.joined(separator: " › "),
-                                            keys: shortcutLabel(modifiers: modifiers, key: key),
-                                            enabled: enabled, element: node))
-                }
+            var values: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(node, attributes, [], &values) == .success,
+                  let fields = values as? [Any], fields.count == 7 else { return }
+            let role = fields[0] as? String
+            let title = fields[1] as? String ?? ""
+            if role == kAXMenuItemRole, !title.isEmpty,
+               let key = shortcutKey(character: fields[2] as? String ?? "", glyph: fields[3] as? Int ?? 0) {
+                let keys = shortcutLabel(modifiers: fields[4] as? Int ?? 0, key: key)
+                matches.append(Shortcut(title: title, group: path.joined(separator: " › "),
+                                        keys: keys, enabled: fields[5] as? Bool ?? true, element: node))
             }
-            let nextPath = !title.isEmpty && role != kAXMenuRole ? path + [title] : path
-            for child in children(of: node, limit: min(160, budget)) {
-                guard budget > 0, ProcessInfo.processInfo.systemUptime < deadline else { break }
-                walk(child, path: nextPath, depth: depth + 1)
+            let next = !title.isEmpty && role != kAXMenuRole ? path + [title] : path
+            let children = fields[6] as? [AXUIElement] ?? []
+            for child in children.prefix(160) {
+                guard budget > 0, !cancelled(), ProcessInfo.processInfo.systemUptime < deadline else { break }
+                walk(child, path: next, depth: depth + 1)
             }
         }
 
-        for menu in children(of: bar, limit: 40) {
+        let menus: [AXUIElement] = read(bar, kAXChildrenAttribute) ?? []
+        for menu in menus.prefix(40) {
             walk(menu, path: [], depth: 0)
         }
         return matches
@@ -106,17 +119,6 @@ enum DesktopAccess {
               let title: String = read(element, kAXTitleAttribute), title == shortcut.title,
               (read(element, kAXEnabledAttribute) as Bool?) != false else { return false }
         return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
-    }
-
-    private static func children(of element: AXUIElement, limit: Int) -> [AXUIElement] {
-        var total = 0
-        var result: CFArray?
-        let attribute = kAXChildrenAttribute as CFString
-        guard limit > 0,
-              AXUIElementGetAttributeValueCount(element, attribute, &total) == .success, total > 0,
-              AXUIElementCopyAttributeValues(element, attribute, 0, min(total, limit), &result) == .success
-        else { return [] }
-        return result as? [AXUIElement] ?? []
     }
 
     static func shortcutLabel(modifiers: Int, key: String) -> String {
@@ -146,26 +148,39 @@ enum DesktopAccess {
         return nil
     }
 
+    private static func frame(position: Any, size: Any) -> CGRect? {
+        guard CFGetTypeID(position as CFTypeRef) == AXValueGetTypeID(),
+              CFGetTypeID(size as CFTypeRef) == AXValueGetTypeID() else { return nil }
+        var point = CGPoint.zero
+        var dimensions = CGSize.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
+              AXValueGetValue(size as! AXValue, .cgSize, &dimensions),
+              dimensions.width > 0, dimensions.height > 0 else { return nil }
+        return CGRect(origin: point, size: dimensions)
+    }
+
     /// A nil result means that the app did not respond. An empty list is a valid response.
     static func windows(for target: AppTarget) -> [SwitchWindow]? {
         let app = application(target.pid)
         guard let all: [AXUIElement] = read(app, kAXWindowsAttribute) else { return nil }
         let focused: AXUIElement? = read(app, kAXFocusedWindowAttribute)
         let ordered = focused.map { front in [front] + all.filter { !CFEqual($0, front) } } ?? all
-        let attributes = [kAXRoleAttribute, kAXTitleAttribute, kAXMinimizedAttribute] as CFArray
+        let attributes = [kAXRoleAttribute, kAXTitleAttribute, kAXMinimizedAttribute,
+                          kAXPositionAttribute, kAXSizeAttribute] as CFArray
         var result: [SwitchWindow] = []
         var receivedAttributes = false
         let deadline = ProcessInfo.processInfo.systemUptime + 0.4
         for window in ordered.prefix(30) {
             var values: CFArray?
             if AXUIElementCopyMultipleAttributeValues(window, attributes, [], &values) == .success,
-               let fields = values as? [Any], fields.count == 3 {
+               let fields = values as? [Any], fields.count == 5 {
                 receivedAttributes = true
                 guard fields[0] as? String == kAXWindowRole else { continue }
                 let title = fields[1] as? String ?? ""
                 result.append(SwitchWindow(target: target, element: window,
                                            title: title.isEmpty ? target.name : title,
-                                           minimized: fields[2] as? Bool ?? false))
+                                           minimized: fields[2] as? Bool ?? false,
+                                           bounds: frame(position: fields[3], size: fields[4])))
             }
             if ProcessInfo.processInfo.systemUptime >= deadline { break }
         }
@@ -181,32 +196,4 @@ enum DesktopAccess {
         AXUIElementPerformAction(element, kAXRaiseAction as CFString)
     }
 
-}
-
-@available(macOS 14.0, *)
-struct WindowPreviewSource {
-    let windows: [SCWindow]
-
-    static func load() async -> WindowPreviewSource? {
-        guard CGPreflightScreenCaptureAccess(),
-              let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-        else { return nil }
-        return WindowPreviewSource(windows: content.windows)
-    }
-
-    func image(for window: SwitchWindow) async -> CGImage? {
-        guard !window.minimized, !Task.isCancelled else { return nil }
-        let matches = windows.filter {
-            $0.owningApplication?.processID == window.target.pid && $0.title == window.title && $0.windowLayer == 0
-        }
-        guard matches.count == 1, let match = matches.first,
-              match.frame.width > 0, match.frame.height > 0 else { return nil }
-        let scale = min(1, 352 / match.frame.width, 204 / match.frame.height)
-        let configuration = SCStreamConfiguration()
-        configuration.width = max(2, Int(match.frame.width * scale))
-        configuration.height = max(2, Int(match.frame.height * scale))
-        configuration.showsCursor = false
-        let filter = SCContentFilter(desktopIndependentWindow: match)
-        return try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-    }
 }

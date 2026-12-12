@@ -95,6 +95,67 @@ private final class WindowCard: NSView {
     @objc private func pick() { activate?() }
 }
 
+/// A compact, stable row of app icons. Created only when Command stays down.
+private final class AppStrip: NSView {
+    private let title = heading("")
+    private let caption = hint("↓ نوافذ التطبيق    ·    Esc إلغاء")
+    private var buttons: [NSButton] = []
+    private var first = -1
+    var choose: ((Int) -> Void)?
+
+    init(frame: NSRect, capacity: Int) {
+        super.init(frame: frame)
+        title.font = .systemFont(ofSize: 17, weight: .semibold)
+        title.lineBreakMode = .byTruncatingTail
+        title.alignment = .center
+        caption.alignment = .center
+        title.frame = NSRect(x: 10, y: 33, width: frame.width - 20, height: 24)
+        caption.frame = NSRect(x: 10, y: 12, width: frame.width - 20, height: 18)
+        addSubview(title)
+        addSubview(caption)
+        let origin = (frame.width - CGFloat(capacity) * 84) / 2
+        for slot in 0..<capacity {
+            let button = NSButton(image: NSImage(), target: self, action: #selector(pick(_:)))
+            button.frame = NSRect(x: origin + CGFloat(slot) * 84 + 4, y: 65, width: 76, height: 76)
+            button.isBordered = false
+            button.imageScaling = .scaleNone
+            button.wantsLayer = true
+            button.layer?.cornerRadius = 17
+            button.layer?.cornerCurve = .continuous
+            addSubview(button)
+            buttons.append(button)
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func display(_ apps: [AppTarget], selected: Int) {
+        let start = min(max(0, selected - buttons.count / 2), apps.count - buttons.count)
+        for (slot, button) in buttons.enumerated() {
+            let index = start + slot
+            if start != first {
+                let app = apps[index]
+                let icon = NSRunningApplication(processIdentifier: app.pid)?.icon?.copy() as? NSImage
+                icon?.size = NSSize(width: 60, height: 60)
+                button.image = icon ?? symbol("app", size: 44)
+                button.tag = index
+                button.setAccessibilityLabel(app.name)
+                button.toolTip = app.name
+            }
+            let chosen = index == selected
+            button.setAccessibilitySelected(chosen)
+            button.layer?.backgroundColor = chosen ? NSColor.controlAccentColor.withAlphaComponent(0.24).cgColor : nil
+            button.layer?.borderWidth = chosen ? 2 : 0
+            button.layer?.borderColor = NSColor.controlAccentColor.cgColor
+        }
+        first = start
+        title.stringValue = apps[selected].name
+        caption.stringValue = "\(selected + 1) من \(apps.count)    ·    ↓ نوافذ التطبيق    ·    Esc إلغاء"
+    }
+
+    @objc private func pick(_ button: NSButton) { choose?(button.tag) }
+}
+
 final class WindowSwitcher: NSObject, NSWindowDelegate {
     private let panel = SwitcherPanel(contentRect: NSRect(x: 0, y: 0, width: 620, height: 230),
                                       styleMask: [.borderless, .nonactivatingPanel],
@@ -104,10 +165,20 @@ final class WindowSwitcher: NSObject, NSWindowDelegate {
     private let title = heading("تبديل النوافذ")
     private let caption = hint("")
     private var windows: [SwitchWindow] = []
+    private var apps: [AppTarget] = []
+    private var appStrip: AppStrip?
+    private var appIndex = 0
+    private var browsingApps = false
+    private var windowSurface: NSView!
+    var onExpand: ((AppTarget) -> Void)?
+    var onSelectApp: ((pid_t) -> Void)?
+    private var activationID = UUID()
     private var cards: [Int: WindowCard] = [:]
     private var isRendering = false
     private var manual = false
+    var isKeyboardSession: Bool { active && !manual }
     private var userNavigated = false
+    private var queuedWindowSteps = 0
     private var selected = 0
     private var request = UUID()
     private var previewTask: Task<Void, Never>?
@@ -132,7 +203,8 @@ final class WindowSwitcher: NSObject, NSWindowDelegate {
         panel.onKey = { [weak self] event in
             switch event.keyCode {
             case 123: self?.move(-1)
-            case 124, 48: self?.move(1)
+            case 124: self?.move(1)
+            case 48: self?.move(event.modifierFlags.contains(.shift) ? -1 : 1)
             case 36: self?.commit()
             case 53: self?.cancel()
             default: return false
@@ -170,49 +242,117 @@ final class WindowSwitcher: NSObject, NSWindowDelegate {
         surface.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.82).cgColor
         fill(surface, in: material)
         fill(column([row([close, NSView(), title]), scroll, caption], insets: 14), in: surface)
+        windowSurface = material
         panel.contentView = material
     }
 
-    func show(_ available: [SwitchWindow], step: Int?, front: pid_t?) {
-        if active, let step { move(step); return }
-        pendingFocus?.cancel()
+    func showApps(_ targets: [AppTarget], step: Int, front: pid_t?) {
+        if active && !manual { move(step); return }
         cancel()
+        activationID = UUID()
+        pendingFocus?.cancel()
+        guard !targets.isEmpty else { return }
         active = true
-        windows = available
-        manual = step == nil
-        // The first pass contains one entry per app in activation order.
-        let base = step == 1 && available.first?.target.pid != front ? -1 : 0
-        select(base + (step ?? 0))
+        manual = false
+        browsingApps = true
+        apps = targets
+        let base = step > 0 && targets.first?.pid != front ? -1 : 0
+        select(base + step)
         let current = request
-        let present = { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.075) { [weak self] in
             guard let self, self.active, self.request == current else { return }
-            self.isRendering = true
-            self.position(width: max(350, min(905, CGFloat(self.windows.count) * 175 + 26)))
-            self.render()
-            if self.manual { self.panel.makeKeyAndOrderFront(nil); self.panel.makeFirstResponder(self.panel) }
-            else { self.panel.orderFrontRegardless() }
+            self.presentApps()
         }
-        if manual { present() }
-        else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: present) }
+    }
+
+    private func presentApps() {
+        isRendering = true
+        let width = activeScreen()?.visibleFrame.width ?? 900
+        let count = min(apps.count, 9, max(1, Int((width - 64) / 84)))
+        let material = NSVisualEffectView()
+        panel.contentView = material
+        position(width: max(310, CGFloat(count) * 84 + 28), height: 156)
+        material.material = .hudWindow
+        material.state = .active
+        material.blendingMode = .behindWindow
+        material.wantsLayer = true
+        material.layer?.cornerRadius = 24
+        material.layer?.masksToBounds = true
+        let icons = AppStrip(frame: material.bounds, capacity: count)
+        icons.choose = { [weak self] index in self?.select(index); self?.commit() }
+        material.addSubview(icons)
+        appStrip = icons
+        icons.display(apps, selected: selected)
+        panel.orderFrontRegardless()
+    }
+
+    func expand() {
+        guard active, browsingApps, apps.indices.contains(selected) else { return }
+        queuedWindowSteps = 0
+        appIndex = selected
+        let app = apps[selected]
+        browsingApps = false
+        request = UUID()
+        userNavigated = false
+        appStrip = nil
+        title.stringValue = app.name
+        presentWindows([SwitchWindow(target: app, element: nil, title: app.name, minimized: false)])
+        onExpand?(app)
+    }
+
+    func collapse() {
+        guard active, !manual, !browsingApps else { return }
+        request = UUID()
+        clearCards()
+        windows.removeAll()
+        browsingApps = true
+        selected = appIndex
+        presentApps()
+    }
+
+    func showWindows(_ available: [SwitchWindow]) {
+        cancel()
+        activationID = UUID()
+        pendingFocus?.cancel()
+        active = true
+        manual = true
+        title.stringValue = "تبديل النوافذ"
+        presentWindows(available)
+    }
+
+    private func presentWindows(_ available: [SwitchWindow]) {
+        windows = available
+        isRendering = true
+        panel.contentView = windowSurface
+        position(width: max(365, min(905, CGFloat(windows.count) * 175 + 26)))
+        selected = 0
+        render()
+        if manual { panel.makeKeyAndOrderFront(nil); panel.makeFirstResponder(panel) }
+        else { panel.orderFrontRegardless() }
+    }
+
+    private func activeScreen() -> NSScreen? {
+        let pointer = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main
     }
 
     func displaySample(_ sample: [SwitchWindow]) {
-        show(sample, step: nil, front: nil)
+        showWindows(sample)
         move(1)
     }
 
-    private func position(width: CGFloat) {
-        let pointer = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main else { return }
+    private func position(width: CGFloat, height: CGFloat = 246) {
+        guard let screen = activeScreen() else { return }
         let frame = screen.visibleFrame
         let width = min(width, frame.width - 36)
-        let size = NSSize(width: width, height: 246)
+        let size = NSSize(width: width, height: height)
         panel.setFrame(NSRect(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2,
                               width: size.width, height: size.height), display: true)
     }
 
     func update(_ refreshed: [SwitchWindow]) {
-        guard active, !userNavigated, windows.indices.contains(selected) else { return }
+        guard active, !browsingApps, !userNavigated, windows.indices.contains(selected) else { return }
+        if !manual, refreshed.contains(where: { $0.target.pid != apps[appIndex].pid }) { return }
         let prior = windows[selected]
         let exact = refreshed.firstIndex { candidate in
             guard let a = prior.element, let b = candidate.element else { return false }
@@ -224,16 +364,32 @@ final class WindowSwitcher: NSObject, NSWindowDelegate {
             clearCards()
         }
         windows = refreshed
-        if isRendering { position(width: max(350, min(905, CGFloat(windows.count) * 175 + 26))) }
-        select(index)
+        if isRendering { position(width: max(365, min(905, CGFloat(windows.count) * 175 + 26))) }
+        if windows.count > 1, queuedWindowSteps != 0 {
+            userNavigated = true
+            select(index + queuedWindowSteps)
+            queuedWindowSteps = 0
+        } else {
+            select(index)
+        }
     }
 
     func move(_ amount: Int) {
+        guard active else { return }
+        if !browsingApps && windows.count == 1 {
+            queuedWindowSteps += amount
+            return
+        }
         userNavigated = true
         select(selected + amount)
     }
 
     private func select(_ index: Int) {
+        if browsingApps {
+            selected = (index % apps.count + apps.count) % apps.count
+            appStrip?.display(apps, selected: selected)
+            return
+        }
         guard !windows.isEmpty else { return }
         selected = (index % windows.count + windows.count) % windows.count
         if isRendering { render() }
@@ -266,13 +422,13 @@ final class WindowSwitcher: NSObject, NSWindowDelegate {
         }
         strip.layoutSubtreeIfNeeded()
         if let card = cards[selected] { strip.scrollToVisible(card.frame.insetBy(dx: -6, dy: 0)) }
-        let action = manual ? "اضغط ↵ أو انقر للاختيار" : "أفلت ⌘ للاختيار"
+        let action = manual ? "↵ للاختيار" : "↑ للتطبيقات  ·  أفلت ⌘ للاختيار"
         caption.stringValue = "\(selected + 1) من \(windows.count)   ·   \(action)   ·   Esc للإلغاء"
         loadPreviews(around: selected)
     }
 
     private func loadPreviews(around index: Int) {
-        guard previewsEnabled, #available(macOS 14, *), previewTask == nil else { return }
+        guard previewsEnabled, windows.contains(where: { $0.element != nil }), #available(macOS 14, *), previewTask == nil else { return }
         let current = request
         let indices = [index, index - 1, index + 1, index - 2, index + 2]
             .filter { cards[$0] != nil && !attempted.contains($0) }
@@ -301,7 +457,13 @@ final class WindowSwitcher: NSObject, NSWindowDelegate {
         }
     }
 
-    var selectedWindow: SwitchWindow? { windows.indices.contains(selected) ? windows[selected] : nil }
+    var selectedWindow: SwitchWindow? {
+        if browsingApps {
+            let app = apps[selected]
+            return SwitchWindow(target: app, element: nil, title: app.name, minimized: false)
+        }
+        return windows.indices.contains(selected) ? windows[selected] : nil
+    }
 
     @objc func commit() {
         let chosen = selectedWindow
@@ -309,29 +471,56 @@ final class WindowSwitcher: NSObject, NSWindowDelegate {
         guard let chosen, let app = NSRunningApplication(processIdentifier: chosen.target.pid),
               !app.isTerminated else { return }
         if app.isHidden { app.unhide() }
-        let activated = app.activate(options: [.activateIgnoringOtherApps])
+        let ticket = activationID
+        let prior = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        onSelectApp?(chosen.target.pid)
+        _ = app.activate(options: [.activateIgnoringOtherApps])
+        // Give the system time to switch Spaces. A later choice supersedes this request.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
+            guard let self, self.activationID == ticket, !app.isTerminated else { return }
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            guard front == prior || front == chosen.target.pid || front == nil else { return }
+            if !app.isActive {
+                self.queue.async {
+                    guard !app.isTerminated, !app.isActive,
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == prior else { return }
+                    AXUIElementSetAttributeValue(DesktopAccess.application(chosen.target.pid),
+                                                 kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                }
+            }
+        }
         let operation = BlockOperation()
         operation.addExecutionBlock { [weak operation] in
-            guard let operation, !operation.isCancelled else { return }
-            if !activated && !app.isTerminated {
-                AXUIElementSetAttributeValue(DesktopAccess.application(chosen.target.pid),
-                                             kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            guard let operation, !operation.isCancelled, !app.isTerminated else { return }
+            if chosen.element != nil {
+                DesktopAccess.raise(chosen)
+            } else if let list = DesktopAccess.windows(for: chosen.target), let first = list.first,
+                      list.allSatisfy({ $0.minimized }), !operation.isCancelled, app.isActive {
+                DesktopAccess.raise(first)
             }
-            if !operation.isCancelled { DesktopAccess.raise(chosen) }
         }
         pendingFocus = operation
         queue.async { operation.start() }
     }
 
+    func windowDidResignKey(_ notification: Notification) {
+        if manual && active { cancel() }
+    }
+
     @objc func cancel() {
         request = UUID()
         active = false
+        queuedWindowSteps = 0
+        browsingApps = false
+        apps.removeAll()
+        appStrip = nil
         isRendering = false
         userNavigated = false
         clearCards()
         windows.removeAll()
         selected = 0
         if panel.isVisible { panel.orderOut(nil) }
+        if panel.contentView !== windowSurface { panel.contentView = nil }
     }
 
     private func clearCards() {

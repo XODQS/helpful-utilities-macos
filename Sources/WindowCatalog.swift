@@ -19,6 +19,7 @@ final class WindowCatalog {
     }()
     private var entries: [pid_t: Entry] = [:]
     private var pending = Set<pid_t>()
+    private var requested = Set<pid_t>()
 
     private let readWindows: (AppTarget) -> [SwitchWindow]?
     var onRefresh: (() -> Void)?
@@ -28,9 +29,9 @@ final class WindowCatalog {
     }
 
     func refresh(_ targets: [AppTarget]) {
-        let live = Set(targets.map(\.pid))
-        entries = entries.filter { live.contains($0.key) }
+        requested = Set(targets.map(\.pid))
         let now = ProcessInfo.processInfo.systemUptime
+        entries = entries.filter { now - $0.value.updated < 120 }
         for target in targets {
             if let entry = entries[target.pid], now - entry.updated < 1 { continue }
             guard pending.insert(target.pid).inserted else { continue }
@@ -42,7 +43,7 @@ final class WindowCatalog {
                     if let windows {
                         self.entries[target.pid] = Entry(windows: windows, updated: ProcessInfo.processInfo.systemUptime)
                     }
-                    if self.pending.isEmpty { self.onRefresh?() }
+                    if self.requested.contains(target.pid) { self.onRefresh?() }
                 }
             }
         }

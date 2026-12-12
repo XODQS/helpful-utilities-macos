@@ -65,6 +65,8 @@ final class NotesPane: NSView, NSTextViewDelegate {
 
     init(model: NoteStore) {
         self.model = model
+        selected = UserDefaults.standard.integer(forKey: "LastNoteSlot")
+        if !model.notes.indices.contains(selected) { selected = 0 }
         super.init(frame: .zero)
         let scroll = NSScrollView()
         scroll.borderType = .noBorder
@@ -144,6 +146,7 @@ final class NotesPane: NSView, NSTextViewDelegate {
     @objc private func selectNote(_ sender: NSButton) {
         guard flush() else { return }
         selected = sender.tag
+        UserDefaults.standard.set(selected, forKey: "LastNoteSlot")
         loadSelected()
         if !preview { window?.makeFirstResponder(editor) }
     }
@@ -164,6 +167,7 @@ final class NotesPane: NSView, NSTextViewDelegate {
             let label = "الملاحظة \(index + 1)" + (index == selected ? "، محددة" : "")
             button.image = symbol(index == selected ? "circle.inset.filled" : "circle.fill", size: index == selected ? 17 : 11)
             button.setAccessibilityLabel(label)
+            button.toolTip = label
         }
         let text = model.notes[selected]
         editor.insertionPointColor = colors[selected]
@@ -185,6 +189,7 @@ final class NotesPane: NSView, NSTextViewDelegate {
         }
         editor.undoManager?.removeAllActions()
         editor.setSelectedRange(NSRange(location: 0, length: 0))
+        editor.scrollRangeToVisible(NSRange(location: 0, length: 0))
         showCount()
     }
 

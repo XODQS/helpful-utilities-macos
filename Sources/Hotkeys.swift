@@ -43,6 +43,8 @@ struct CommandGesture {
 final class GlobalKeys {
     var onClipboard: (() -> Void)?
     var onCycle: ((Int) -> Void)?
+    var onExpand: (() -> Void)?
+    var onCollapse: (() -> Void)?
     var onCommit: (() -> Void)?
     var onCancel: (() -> Void)?
     var onCommandTap: (() -> Void)?
@@ -61,6 +63,11 @@ final class GlobalKeys {
     private var clipboardKey = false
     private var windowKeys = false
     private var shortcutKeys = false
+
+    var isHealthy: Bool {
+        guard let tap else { return !windowKeys && !shortcutKeys && !clipboardKey }
+        return CFMachPortIsValid(tap) && CGEvent.tapIsEnabled(tap: tap)
+    }
 
     func configure(windows: Bool, shortcuts: Bool, clipboard: Bool) -> Bool {
         stop()
@@ -178,7 +185,7 @@ final class GlobalKeys {
                 // If permission is revoked while running, leave Command–Tab to macOS.
                 guard DesktopAccess.allowed, !IsSecureEventInputEnabled() else { return false }
                 switching = true
-                let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] timer in
+                let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] timer in
                     guard let self, self.switching else { timer.invalidate(); return }
                     if !CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand) {
                         timer.invalidate()
@@ -191,6 +198,12 @@ final class GlobalKeys {
             }
             let step = modifiers.contains(.maskShift) ? -1 : 1
             DispatchQueue.main.async { [weak self] in self?.onCycle?(step) }
+            return true
+        }
+        if switching, key == kVK_DownArrow || key == kVK_UpArrow {
+            DispatchQueue.main.async { [weak self] in
+                if key == kVK_DownArrow { self?.onExpand?() } else { self?.onCollapse?() }
+            }
             return true
         }
         if switching, key == kVK_LeftArrow || key == kVK_RightArrow {

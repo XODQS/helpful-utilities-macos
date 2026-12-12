@@ -34,6 +34,7 @@ final class ClipPane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSear
     private var matches: [Int] = []
     private var recording = false
     private var storageIssue = false
+    private var shortcutEnabled = false
     var choose: ((Clip) -> Void)?
     var remove: ((Clip) -> Void)?
     var startRecording: (() -> Void)?
@@ -98,11 +99,12 @@ final class ClipPane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSear
         window?.makeFirstResponder(search)
     }
 
-    func update(_ clips: [Clip], recording: Bool, storageIssue: Bool) {
+    func update(_ clips: [Clip], recording: Bool, storageIssue: Bool, shortcutEnabled: Bool) {
         let selection = matches.indices.contains(table.selectedRow) ? self.clips[matches[table.selectedRow]].text : nil
         self.clips = clips
         self.recording = recording
         self.storageIssue = storageIssue
+        self.shortcutEnabled = shortcutEnabled
         filter()
         if let selection, let row = matches.firstIndex(where: { clips[$0].text == selection }) { select(row) }
     }
@@ -116,8 +118,9 @@ final class ClipPane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSear
         recordButton.isHidden = recording || !term.isEmpty
         empty.stringValue = !term.isEmpty ? "ما لقينا نصًا يطابق بحثك."
             : recording ? "انسخ أي نص وسيظهر هنا." : "شغّل التسجيل للاحتفاظ بالنصوص التي تنسخها."
+        let shortcut = shortcutEnabled ? "   ·   فتح الحافظة \u{2066}⌃⌥V\u{2069}" : ""
         footer.stringValue = storageIssue ? "تعذّر حفظ آخر تغيير"
-            : "نسخ المحدد \u{2066}↵\u{2069}   ·   التنقّل \u{2066}↑ ↓\u{2069}   ·   فتح الحافظة \u{2066}⌃⌥V\u{2069}"
+            : "نسخ المحدد \u{2066}↵\u{2069}   ·   التنقّل \u{2066}↑ ↓\u{2069}" + shortcut
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { matches.count }
@@ -128,7 +131,8 @@ final class ClipPane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSear
         label.font = .systemFont(ofSize: 13, weight: .medium)
         label.maximumNumberOfLines = 1
         label.lineBreakMode = .byTruncatingTail
-        let time = hint(clip.date.formatted(date: .omitted, time: .shortened))
+        let today = Calendar.current.isDateInToday(clip.date)
+        let time = hint(clip.date.formatted(date: today ? .omitted : .numeric, time: .shortened))
         time.alignment = .natural
         let icon = NSImageView(image: symbol("text.alignleft") ?? NSImage())
         icon.contentTintColor = .secondaryLabelColor
@@ -320,6 +324,7 @@ final class ShortcutBoard: NSView, NSSearchFieldDelegate {
                           || $0.group.localizedStandardContains(query) || $0.keys.localizedStandardContains(query)
         }
         if visible.isEmpty, !query.isEmpty {
+            scroll.contentView.scroll(to: .zero)
             let empty = hint("لا توجد اختصارات مطابقة. جرّب اسم الأمر أو رمز الاختصار.")
             content = empty
             fill(empty, in: host)

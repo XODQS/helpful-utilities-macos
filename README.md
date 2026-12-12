@@ -7,7 +7,7 @@ A lightweight native macOS menu bar app that brings clipboard history, quick not
 - **Clipboard** — Search recent copied text from the menu bar or with Control–Option–V. Choose an item and paste it with Command–V. History can be paused or cleared.
 - **Quick notes** — Seven locally saved notes, with Markdown preview and text import and export.
 - **App shortcuts** — Tap and release Right Command to display the frontmost app's menu shortcuts. Search, select an enabled command, or print the list and save it as PDF. The gear menu offers alternative hold gestures and adjustable delays.
-- **Window switcher** — Tap Command–Tab to return to the last active app, or hold Command and press Tab to browse. The first pass offers one entry per app, followed by its additional windows. Shift–Tab moves backwards and Escape cancels. Window details and optional previews load separately. An app that cannot provide a window list stays selectable by its icon.
+- **App and window switching** — Tap Command–Tab to return to the previous app. Hold Command to see the compact icon strip. Each running app appears once. Press Tab or Shift–Tab to move forward or back, ↓ for the selected app’s windows, and ↑ to return to apps. Release Command to choose or press Escape to cancel. The Windows tab also lists windows across apps. Thumbnails are optional.
 - **Screenshots** — View enabled macOS screenshot shortcuts and open capture tools from the shortcuts panel.
 
 ## Compatibility
@@ -49,7 +49,9 @@ Choose a new output path if that app already exists. The build uses the system S
 
 **الخدمات المساعدة** يجمع الحافظة والملاحظات واختصارات التطبيقات وتبديل النوافذ في أيقونة واحدة. اضغط ⌘ اليمين وأفلته لعرض اختصارات التطبيق الأمامي، واستخدم ⌘⇥ للتنقل بين النوافذ. إعدادات التسجيل والأذونات والاختصارات متاحة من أيقونة الترس.
 
-في الإصدار 1.3، ضغطة سريعة على ⌘⇥ تعيدك للتطبيق السابق. استمر بالضغط على ⌘ وكرّر Tab لاختيار نافذة، أو اضغط Esc للإلغاء. تظهر التطبيقات مباشرة، وتُحدَّث تفاصيل النوافذ في الخلفية. إذا تعذرت قراءة نوافذ تطبيق، تقدر تختاره بأيقونته.
+في الإصدار 1.4، اضغط ⌘⇥ للعودة للتطبيق السابق. استمر بالضغط على ⌘ وكرّر Tab للتنقّل بين التطبيقات، أو أضف Shift للرجوع. يظهر كل تطبيق مرة واحدة. اضغط ↓ لاختيار نافذة من التطبيق المحدد، و↑ للعودة إلى شريط التطبيقات. أفلت ⌘ للاختيار أو اضغط Esc للإلغاء.
+
+تفتح الملاحظات على آخر ملاحظة اخترتها. تتحدّث الحافظة عند فتحها إذا كان التسجيل مفعّلًا، وتعرض تاريخ النصوص المنسوخة في الأيام السابقة.
 
 يستهدف التطبيق أجهزة ماك بمعالجات Apple Silicon ونظام macOS 13 أو أحدث. الملاحظات وسجل الحافظة محفوظان محليًا. جُرّبت الوظائف الأساسية على جهاز M1.
 
